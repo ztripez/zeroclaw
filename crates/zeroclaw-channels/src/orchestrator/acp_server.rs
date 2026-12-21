@@ -21,7 +21,9 @@ use zeroclaw_api::jsonrpc::{
 use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage, ToolCall};
 use zeroclaw_api::plan::PlanEntry;
 use zeroclaw_config::schema::{Config, ResolvedContextLimits};
-use zeroclaw_infra::acp_session_store::{AcpSessionData, AcpSessionRestore, AcpSessionStore};
+use zeroclaw_infra::acp_session_store::{
+    AcpSessionData, AcpSessionRestore, AcpSessionStore, FAILURE_TURN_SENTINEL,
+};
 use zeroclaw_memory::Memory;
 use zeroclaw_providers::SafeguardFallbackNotice;
 use zeroclaw_providers::turn_accounting::{
@@ -50,16 +52,6 @@ const CANCELLATION_EVENT_TOOL_ID: &str = "zeroclaw.acp.turn-cancelled.v1";
 /// discriminator so a real tool call with the reserved name but genuine
 /// arguments is not misclassified.
 const CANCELLATION_EVENT_TOOL_ARGS: &str = "{}";
-
-/// Durable failed-turn marker. A transcript stores this reserved,
-/// locale-independent sentinel where the failure boundary is; the localized
-/// `[turn failed]` text is projected when the transcript is restored (client
-/// replay and provider seed separately). Persisting the localized rendering
-/// instead would make failed-turn recognition depend on the process locale: a
-/// session saved under one locale and reloaded under another would no longer
-/// recognize its own failed turns, and a provider-rejected attachment would
-/// re-enter the next provider request.
-const FAILURE_TURN_SENTINEL: &str = "zeroclaw.acp.turn-failed.v1";
 
 /// One provider-seed row paired with the index of the stored client row it
 /// came from. The single derived view `session/load` uses to align client
@@ -8418,10 +8410,11 @@ mod tests {
             Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
         let session_id = "sess-failed-turn-persist";
         store
-            .create_session(
+            .create_session_with_interaction_surface(
                 session_id,
                 "test-agent",
                 &cwd.path().to_string_lossy(),
+                Some("webchat"),
                 None,
             )
             .unwrap();
@@ -8447,6 +8440,7 @@ mod tests {
                 content: "port = 8080".to_string(),
                 tool_name: "read_file".to_string(),
             }]),
+            ConversationMessage::Chat(ChatMessage::assistant("The configured port is")),
         ];
 
         AcpServer::replace_transcript(
@@ -8504,6 +8498,20 @@ mod tests {
             }
             other => panic!("expected trailing failure sentinel, got {other:?}"),
         }
+
+        // The dashboard binds replayed thinking to the final assistant reply.
+        // The failure boundary must stay in ACP storage and out of that view.
+        let visible = store.operator_webchat_history(session_id).unwrap();
+        assert_eq!(
+            visible
+                .iter()
+                .map(|row| (row.message.role.as_str(), row.message.content.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("user", "read the config file"),
+                ("assistant", "The configured port is")
+            ]
+        );
     }
 
     #[test]
